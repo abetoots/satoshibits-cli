@@ -2,6 +2,8 @@ import fs from "fs";
 import path from "path";
 import yaml from "js-yaml";
 
+import { splitSkillFrontmatter } from "./skill-frontmatter.mjs";
+
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -74,7 +76,7 @@ interface PluginSkillFile {
 }
 
 function skillName(content: string, folder: string): string {
-  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(content)?.[1];
+  const frontmatter = splitSkillFrontmatter(content)?.frontmatter;
   if (!frontmatter) return folder;
   try {
     const { name } = record(yaml.load(frontmatter));

@@ -24,9 +24,8 @@ export async function validateCommand(options: ValidateOptions) {
   const cwd = process.cwd();
   const skillsDir = path.join(cwd, ".claude", "skills");
   const home = os.homedir();
-  const pluginSkills = path.resolve(cwd) === path.resolve(home)
-    ? readPluginSkills(home).skills
-    : undefined;
+  const inHome = path.resolve(cwd) === path.resolve(home);
+  const pluginSkills = inHome ? readPluginSkills(home).skills : undefined;
   const conflicts = new Map<string, string>();
   for (const [name, claims] of pluginSkills ?? []) {
     if (claims.length > 1) conflicts.set(name, pluginConflict(claims));
@@ -41,7 +40,7 @@ export async function validateCommand(options: ValidateOptions) {
   }
 
   // 2. Load skill-rules configuration
-  const config = loadSkillRules(skillsDir);
+  const { config, format } = loadSkillRules(skillsDir) ?? {};
 
   if (config && (typeof config !== "object" || Array.isArray(config))) {
     console.log(
@@ -124,17 +123,29 @@ export async function validateCommand(options: ValidateOptions) {
 
   for (const skillName of Object.keys(skills)) {
     if (malformedRules.has(skillName) || conflicts.has(skillName)) continue;
-    if (skillExists(skillsDir, skillName, pluginSkills)) {
-      validSkills.push(skillName);
-    } else {
-      orphanedSkills.push(skillName);
+    const qualified = skillName.includes(":");
+    if (qualified && inHome && format === "json") {
       issues.push({
         severity: "error",
         skillName,
-        message: skillName.includes(":")
+        message: "Plugin rules require skill-rules.yaml",
+      });
+      continue;
+    }
+
+    if (skillExists(skillsDir, skillName, pluginSkills)) {
+      validSkills.push(skillName);
+    } else {
+      if (!qualified) orphanedSkills.push(skillName);
+      issues.push({
+        severity: "error",
+        skillName,
+        message: qualified
           ? "Plugin skill not found in enabled user installations"
           : "Referenced in skill-rules but SKILL.md not found",
-        suggestion: "Remove from skill-rules or create SKILL.md",
+        suggestion: qualified
+          ? "Check the user plugin installation and its SKILL.md"
+          : "Remove from skill-rules or create SKILL.md",
       });
     }
   }
@@ -283,7 +294,9 @@ export async function validateCommand(options: ValidateOptions) {
 /**
  * Load skill-rules configuration (yaml or json)
  */
-function loadSkillRules(skillsDir: string): SkillConfig | null {
+function loadSkillRules(
+  skillsDir: string,
+): { config: SkillConfig; format: "yaml" | "json" } | null {
   const yamlPath = path.join(skillsDir, "skill-rules.yaml");
   const jsonPath = path.join(skillsDir, "skill-rules.json");
 
@@ -291,7 +304,7 @@ function loadSkillRules(skillsDir: string): SkillConfig | null {
   if (fs.existsSync(yamlPath)) {
     try {
       const content = fs.readFileSync(yamlPath, "utf8");
-      return yaml.load(content) as SkillConfig;
+      return { config: yaml.load(content) as SkillConfig, format: "yaml" };
     } catch (error) {
       console.log(chalk.red("❌ Error parsing skill-rules.yaml"));
       if (error instanceof Error) {
@@ -305,7 +318,7 @@ function loadSkillRules(skillsDir: string): SkillConfig | null {
   if (fs.existsSync(jsonPath)) {
     try {
       const content = fs.readFileSync(jsonPath, "utf8");
-      return JSON.parse(content) as SkillConfig;
+      return { config: JSON.parse(content) as SkillConfig, format: "json" };
     } catch (error) {
       console.log(chalk.red("❌ Error parsing skill-rules.json"));
       if (error instanceof Error) {

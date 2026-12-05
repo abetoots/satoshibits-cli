@@ -165,12 +165,12 @@ function loadExistingConfig(configPath: string): SkillRulesConfig | null {
     return null;
   }
 
-  try {
-    const content = fs.readFileSync(configPath, "utf8");
-    return yaml.load(content) as SkillRulesConfig;
-  } catch {
-    return null;
-  }
+  const content = fs.readFileSync(configPath, "utf8");
+  return (yaml.load(content) as SkillRulesConfig | undefined) ?? null;
+}
+
+function configReadError(error: unknown): string {
+  return `Cannot read skill-rules.yaml: ${error instanceof Error ? error.message : String(error)}`;
 }
 
 const byKey = <T,>(entries: Record<string, T>): Record<string, T> =>
@@ -210,8 +210,7 @@ async function prepareSync(
   }
 
   const skippedPersonal: string[] = [];
-  const untriggeredPlugins = new Set<string>();
-  const invalidPlugins = new Set<string>();
+  const untriggeredSkills = new Set<string>();
 
   // 3. parse each skill file
   const result: SyncResult = {
@@ -239,7 +238,6 @@ async function prepareSync(
     const parsed = parseFrontmatter(content, filePath);
 
     if (!parsed.success) {
-      if (plugin) invalidPlugins.add(plugin.key.split(":")[0]!);
       result.errors.push({
         skill: relativePath,
         error: parsed.error ?? "Unknown parse error",
@@ -256,8 +254,11 @@ async function prepareSync(
     const triggers = parsed.frontmatter?.smartTriggers;
 
     if (!triggers) {
-      if (plugin && !Object.hasOwn(parsed.frontmatter?.raw ?? {}, "x-smart-triggers")) {
-        untriggeredPlugins.add(skillName);
+      if (
+        (scope === "project" || syncingUserScope) &&
+        !Object.hasOwn(parsed.frontmatter?.raw ?? {}, "x-smart-triggers")
+      ) {
+        untriggeredSkills.add(skillName);
       }
       result.skipped.push(skillName);
       if (verbose) {
@@ -325,11 +326,6 @@ async function prepareSync(
   /** previously-synced entries whose SKILL.md no longer exists */
   const droppedStale: string[] = [];
   const droppedTriggers: string[] = [];
-  /**
-   * Previously-synced entries whose SKILL.md is still present but produced no rule this
-   * run (parse error / triggers removed). Preserved AND kept sync-owned, so a later
-   * genuine deletion still triggers the stale-drop instead of the rule lingering forever.
-   */
   const preservedSyncOwned: string[] = [];
 
   // first, add all synced skills
@@ -340,13 +336,7 @@ async function prepareSync(
   // then, preserve manual skills (those not synced from SKILL.md)
   for (const [name, rule] of Object.entries(existingSkills)) {
     if (conflicts.has(name)) continue;
-    const pluginName = name.includes(":") ? name.split(":")[0] : undefined;
     const previousScope = syncMetadata?.skillScopes?.[name];
-    const available = pluginName
-      ? pluginSkills?.activePlugins.has(pluginName) === true
-      : true;
-    const missing = available && !invalidPlugins.has(pluginName ?? "") &&
-      !skillExists(skillsDir, name, pluginSkills?.skills);
 
     if (syncedRules[name]) {
       // skill was synced, use synced version (but preserve manual additions)
@@ -365,18 +355,13 @@ async function prepareSync(
       // resolve them and — because project rules win collisions — they shadow the working
       // user-scope skill. Always drop them from a project config.
       droppedPersonal.push(name);
-    } else if (previousScope && untriggeredPlugins.has(name)) {
+    } else if (previousScope && untriggeredSkills.has(name)) {
       droppedTriggers.push(name);
-    } else if (previousScope && missing) {
-      // Previously synced, and its SKILL.md is genuinely GONE (not merely unparseable or
-      // stripped of triggers — those still exist on disk). Drop it so a deleted skill's
-      // generated rule doesn't linger forever. Same existence predicate `validate` uses.
+    } else if (previousScope && !name.includes(":") && !skillExists(skillsDir, name)) {
+      // plugin availability is local to each installation of a shared rules file
       droppedStale.push(name);
     } else if (previousScope) {
-      // Previously synced, file still present but produced no rule this run (parse error /
-      // triggers removed). Preserve the rule, but keep it SYNC-OWNED — carrying its prior
-      // scope forward (below) — so a later genuine deletion still drops it. Demoting it to
-      // "manual" here would permanently defeat the stale-drop for that skill.
+      // preserve ownership when a source is unavailable or its frontmatter is invalid
       mergedSkills[name] = rule;
       preservedSyncOwned.push(name);
       skillScopes[name] = previousScope;
@@ -403,8 +388,6 @@ async function prepareSync(
     _sync: {
       lastSync: new Date().toISOString(),
       checksum,
-      // keep transiently-broken synced skills in the sync-owned set so their scope
-      // metadata survives and a later deletion still drops them
       syncedSkills: [...Object.keys(syncedRules), ...preservedSyncOwned].sort(),
       manualSkills: newManualSkills.sort(),
       skillScopes: byKey(skillScopes),
@@ -427,7 +410,14 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
   const cwd = process.cwd();
   const skillsDir = path.join(cwd, ".claude", "skills");
   const configPath = path.join(skillsDir, "skill-rules.yaml");
-  const existingConfig = loadExistingConfig(configPath);
+  let existingConfig: SkillRulesConfig | null;
+  try {
+    existingConfig = loadExistingConfig(configPath);
+  } catch (error) {
+    console.error(chalk.red(configReadError(error)));
+    process.exitCode = 1;
+    return;
+  }
   const spinner = ora("Scanning for SKILL.md files...").start();
   const {
     finalConfig, result, skillFiles, legacyCommandsCount, conflicts,
@@ -485,7 +475,7 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
 
   if (droppedTriggers.length > 0) {
     console.log(chalk.yellow(
-      `⊘ ${dryRun ? "Would remove" : "Removed"} plugin rules without triggers: ${droppedTriggers.join(", ")}`,
+      `⊘ ${dryRun ? "Would remove" : "Removed"} rules without triggers: ${droppedTriggers.join(", ")}`,
     ));
   }
 
@@ -617,7 +607,12 @@ export async function checkSyncStatus(
     };
   }
 
-  const config = loadExistingConfig(configPath);
+  let config: SkillRulesConfig | null;
+  try {
+    config = loadExistingConfig(configPath);
+  } catch (error) {
+    return { isStale: true, message: configReadError(error) };
+  }
   const syncMetadata = config?._sync;
 
   // no sync metadata means manually created

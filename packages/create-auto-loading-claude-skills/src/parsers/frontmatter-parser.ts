@@ -7,6 +7,7 @@
  */
 
 import yaml from "js-yaml";
+import { splitSkillFrontmatter } from "@satoshibits/claude-skill-runtime";
 
 import type { ActivationStrategy, SkillRule } from "@satoshibits/claude-skill-runtime";
 
@@ -83,11 +84,6 @@ export interface SkillParseResult {
 }
 
 /**
- * Frontmatter delimiter pattern (---\n...---\n)
- */
-const FRONTMATTER_REGEX = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/;
-
-/**
  * Parse YAML frontmatter from a skill file content
  *
  * @param content - Raw file content
@@ -98,9 +94,16 @@ export function parseFrontmatter(
   content: string,
   filePath: string,
 ): SkillParseResult {
-  const match = FRONTMATTER_REGEX.exec(content);
+  const document = splitSkillFrontmatter(content);
+  if (!document) {
+    return {
+      success: false,
+      error: "Frontmatter is missing its closing --- delimiter",
+      filePath,
+    };
+  }
 
-  if (!match) {
+  if (!document.frontmatter) {
     // no frontmatter found - valid skill file without metadata
     return {
       success: true,
@@ -108,14 +111,13 @@ export function parseFrontmatter(
         standard: {},
         raw: {},
       },
-      content: content.trim(),
+      content: document.body.trim(),
       filePath,
     };
   }
 
   try {
-    const yamlContent = match[1]!;
-    const raw = yaml.load(yamlContent) as Record<string, unknown>;
+    const raw = yaml.load(document.frontmatter) as Record<string, unknown>;
 
     if (typeof raw !== "object" || raw === null) {
       return {
@@ -149,9 +151,6 @@ export function parseFrontmatter(
       );
     }
 
-    // remaining content after frontmatter
-    const remainingContent = content.slice(match[0].length).trim();
-
     return {
       success: true,
       frontmatter: {
@@ -159,7 +158,7 @@ export function parseFrontmatter(
         smartTriggers,
         raw,
       },
-      content: remainingContent,
+      content: document.body.trim(),
       filePath,
     };
   } catch (error) {
