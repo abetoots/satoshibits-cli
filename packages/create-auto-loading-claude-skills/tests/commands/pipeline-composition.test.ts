@@ -7,6 +7,7 @@
  * fixture catches that class of defect.
  */
 import fs from "fs";
+import yaml from "js-yaml";
 import os from "os";
 import path from "path";
 import { spawnSync } from "child_process";
@@ -17,6 +18,10 @@ const CLI = path.join(__dirname, "../../dist/src/bin/cli.js");
 const HOOK = path.join(
   __dirname,
   "../../dist/src/templates/hooks/skill-activation-prompt.js",
+);
+const JSON_HOOK = path.join(
+  __dirname,
+  "../../dist/src/templates/hooks/skill-activation-json.js",
 );
 
 const SKILL_MD = (name: string, keyword: string) => `---
@@ -31,6 +36,11 @@ x-smart-triggers:
 
 # ${name}
 `;
+
+const GUARANTEED_PLUGIN_SKILL = SKILL_MD("demo", "deploy").replace(
+  "suggestive",
+  "guaranteed",
+);
 
 describe("sync → sync-status → validate → hook pipeline", () => {
   let projectDir: string;
@@ -54,6 +64,295 @@ describe("sync → sync-status → validate → hook pipeline", () => {
   afterEach(() => {
     fs.rmSync(projectDir, { recursive: true, force: true });
     fs.rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  describe("user-installed plugin skills", () => {
+    interface Install {
+      scope: string;
+      installPath: string;
+    }
+    let enabled: Record<string, boolean>;
+    let installs: Record<string, Install[]>;
+    let config: string;
+
+    function write(file: string, content: string): string {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, content);
+      return file;
+    }
+
+    function saveInstalls() {
+      write(path.join(homeDir, ".claude/settings.json"), JSON.stringify({ enabledPlugins: enabled }));
+      write(path.join(homeDir, ".claude/plugins/installed_plugins.json"), JSON.stringify({
+        version: 2,
+        plugins: installs,
+      }));
+    }
+
+    function install(id: string, name: string, scope = "user"): string {
+      const installPath = path.join(homeDir, "cache", id);
+      enabled[id] = true;
+      installs[id] = [{ scope, installPath }];
+      saveInstalls();
+      write(path.join(installPath, ".claude-plugin/plugin.json"), JSON.stringify({ name }));
+      return installPath;
+    }
+
+    function pluginFile(root: string, folder: string, content: string): string {
+      return write(path.join(root, "skills", folder, "SKILL.md"), content);
+    }
+
+    function rules(file = config) {
+      expect(fs.existsSync(file)).toBe(true);
+      const rulesFile = yaml.load(fs.readFileSync(file, "utf8")) as {
+        skills: Record<string, unknown>;
+        _sync: { manualSkills: string[]; syncedSkills: string[]; skillScopes: Record<string, string> };
+      };
+      return rulesFile;
+    }
+
+    function hook(cwd: string): string {
+      const result = spawnSync("node", [JSON_HOOK], {
+        cwd,
+        input: JSON.stringify({
+          cwd,
+          session_id: "plugin",
+          hook_event_name: "UserPromptSubmit",
+          prompt: "help me deploy",
+        }),
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          USERPROFILE: homeDir,
+          CLAUDE_PROJECT_DIR: "",
+        },
+      });
+      expect(result.status).toBe(0);
+      const output = JSON.parse(result.stdout) as {
+        hookSpecificOutput?: { additionalContext?: string };
+      };
+      return output.hookSpecificOutput?.additionalContext ?? "";
+    }
+
+    beforeEach(() => {
+      enabled = {};
+      installs = {};
+      config = path.join(homeDir, ".claude/skills/skill-rules.yaml");
+    });
+
+    it("compiles the manifest-qualified name and skips skills without triggers", () => {
+      const plugin = install("catalog-entry@remote", "agent-skills");
+      pluginFile(plugin, "renamed-folder", GUARANTEED_PLUGIN_SKILL);
+      pluginFile(plugin, "quiet", "---\nname: quiet\n---\n");
+
+      expect(run("sync", homeDir).code).toBe(0);
+      expect(rules().skills).toEqual({
+        "agent-skills:demo": {
+          type: "domain",
+          enforcement: "block",
+          priority: "critical",
+          description: "demo description",
+          activationStrategy: "guaranteed",
+          promptTriggers: { keywords: ["deploy"] },
+        },
+      });
+      expect(run("validate", homeDir).code).toBe(0);
+      expect(hook(projectDir)).toContain(path.join(plugin, "skills", "renamed-folder"));
+    });
+
+    it("excludes disabled plugins and non-user installs", () => {
+      const active = install("active@remote", "agent-skills");
+      const disabled = install("disabled@remote", "disabled");
+      const project = install("project@remote", "project", "project");
+      const local = install("local@remote", "local", "local");
+      installs["active@remote"]!.unshift({ scope: "project", installPath: project });
+      enabled["disabled@remote"] = false;
+      saveInstalls();
+      for (const plugin of [active, disabled, project, local]) {
+        pluginFile(plugin, "demo", GUARANTEED_PLUGIN_SKILL);
+      }
+      pluginFile(project, "project-only", SKILL_MD("project-only", "deploy"));
+
+      run("sync", homeDir);
+      expect(Object.keys(rules().skills)).toEqual(["agent-skills:demo"]);
+    });
+
+    it.each(["project", "home"])("injects the skill directory and full file from %s", (location) => {
+      const plugin = install("agent-skills@remote", "agent-skills");
+      const skill = pluginFile(plugin, "demo", GUARANTEED_PLUGIN_SKILL);
+      const configContents = {
+        skills: {
+          "agent-skills:demo": {
+            type: "domain",
+            enforcement: "block",
+            priority: "critical",
+            description: "a plugin skill",
+            activationStrategy: "guaranteed",
+            promptTriggers: { keywords: ["deploy"] },
+          },
+        },
+      };
+      const cwd = location === "home" ? homeDir : projectDir;
+      write(path.join(homeDir, ".claude/skills/skill-rules.json"), JSON.stringify(configContents));
+      expect(hook(cwd)).not.toContain(path.dirname(skill));
+
+      write(config, yaml.dump(configContents));
+      expect(hook(cwd)).toContain(
+        `Base directory for this skill: ${path.dirname(skill)}\n${GUARANTEED_PLUGIN_SKILL}`,
+      );
+    });
+
+    it("compiles a user folder skill and a plugin skill with the same name", () => {
+      const plugin = install("agent-skills@remote", "agent-skills");
+      pluginFile(plugin, "demo", GUARANTEED_PLUGIN_SKILL);
+      write(path.join(homeDir, ".claude/skills/demo/SKILL.md"), SKILL_MD("demo", "folder"));
+
+      run("sync", homeDir);
+
+      expect(Object.keys(rules().skills)).toEqual(["agent-skills:demo", "demo"]);
+    });
+
+    it("neither compiles plugin rules in a project nor injects a project-declared plugin rule", () => {
+      const plugin = install("agent-skills@remote", "agent-skills");
+      pluginFile(plugin, "demo", GUARANTEED_PLUGIN_SKILL);
+      pluginFile(plugin, "personal", GUARANTEED_PLUGIN_SKILL.replaceAll("demo", "personal"));
+      write(path.join(projectDir, ".claude/skills/project/SKILL.md"), SKILL_MD("project", "project"));
+      const projectConfig = path.join(projectDir, ".claude/skills/skill-rules.yaml");
+      run("sync", homeDir);
+      run("sync", projectDir);
+      expect(Object.keys(rules(projectConfig).skills)).toEqual(["project"]);
+      expect(run("sync-status", projectDir).code).toBe(0);
+
+      const home = rules();
+      const demo = home.skills["agent-skills:demo"];
+      expect(demo).toBeDefined();
+      write(projectConfig, yaml.dump({ skills: { "agent-skills:demo": demo } }));
+      const output = hook(projectDir);
+      expect(output).toContain(path.join(plugin, "skills", "personal"));
+      expect(output).not.toContain(path.join(plugin, "skills", "demo"));
+    });
+
+    it("keeps an uninstalled plugin's rule and names it in the validation error", () => {
+      const plugin = install("agent-skills@remote", "agent-skills");
+      pluginFile(plugin, "demo", GUARANTEED_PLUGIN_SKILL);
+      const other = install("other@remote", "other");
+      pluginFile(other, "other", SKILL_MD("other", "other-keyword"));
+      run("sync", homeDir);
+      const demo = rules().skills["agent-skills:demo"];
+      expect(demo).toBeDefined();
+      delete installs["agent-skills@remote"];
+      saveInstalls();
+
+      run("sync", homeDir);
+      expect(rules().skills["agent-skills:demo"]).toEqual(demo);
+      expect(hook(projectDir)).not.toContain(path.join(plugin, "skills", "demo"));
+      const result = run("validate", homeDir);
+      expect(result.code).toBe(1);
+      expect(result.stdout).toContain("agent-skills");
+      expect(result.stdout).toContain("other:other");
+    });
+
+    it("sorts rule and metadata keys and leaves an unchanged file byte-identical", () => {
+      const plugin = install("agent-skills@remote", "agent-skills");
+      pluginFile(plugin, "a-directory", SKILL_MD("zulu", "zulu"));
+      pluginFile(plugin, "z-directory", SKILL_MD("alpha", "alpha"));
+      const manualRule = {
+        type: "domain", enforcement: "suggest", priority: "medium", description: "manual",
+      };
+      write(config, yaml.dump({ skills: { zebra: manualRule, aardvark: manualRule } }));
+
+      run("sync", homeDir);
+      const { skills, _sync } = rules();
+      expect(Object.keys(skills)).toEqual(["aardvark", "agent-skills:alpha", "agent-skills:zulu", "zebra"]);
+      expect(_sync.syncedSkills).toEqual(["agent-skills:alpha", "agent-skills:zulu"]);
+      expect(_sync.manualSkills).toEqual(["aardvark", "zebra"]);
+      expect(Object.keys(_sync.skillScopes)).toEqual(_sync.syncedSkills);
+      const first = fs.readFileSync(config);
+      fs.utimesSync(config, 1_700_000_000, 1_700_000_000);
+      const mtime = fs.statSync(config).mtimeMs;
+      run("sync", homeDir);
+      expect(fs.readFileSync(config)).toEqual(first);
+      expect(fs.statSync(config).mtimeMs).toBe(mtime);
+    });
+
+    it("tracks added plugin triggers from the live directory marketplace", () => {
+      const cached = install("catalog-entry@local", "agent-skills");
+      pluginFile(cached, "demo", SKILL_MD("demo", "cached-keyword"));
+      const marketplace = path.join(homeDir, "marketplace");
+      const live = path.join(marketplace, "plugins/current");
+      write(path.join(homeDir, ".claude/plugins/known_marketplaces.json"), JSON.stringify({
+        local: { source: { source: "directory", path: marketplace }, installLocation: marketplace },
+      }));
+      write(path.join(marketplace, ".claude-plugin/marketplace.json"), JSON.stringify({
+        name: "local", plugins: [{ name: "catalog-entry", source: "./plugins/current" }],
+      }));
+      write(path.join(live, ".claude-plugin/plugin.json"), JSON.stringify({ name: "agent-skills" }));
+      pluginFile(live, "demo", GUARANTEED_PLUGIN_SKILL);
+      const quiet = pluginFile(live, "quiet", "---\nname: quiet\n---\n");
+
+      run("sync", homeDir);
+      expect(rules().skills["agent-skills:demo"]).toMatchObject({ promptTriggers: { keywords: ["deploy"] } });
+      expect(rules().skills).not.toHaveProperty("agent-skills:quiet");
+      expect(hook(projectDir)).toContain(path.join(live, "skills", "demo"));
+      expect(run("sync-status", homeDir).code).toBe(0);
+      write(quiet, SKILL_MD("quiet", "quiet-keyword"));
+      expect(run("sync-status", homeDir).code).toBe(1);
+      run("sync", homeDir);
+      expect(run("sync-status", homeDir).code).toBe(0);
+      expect(rules().skills["agent-skills:quiet"]).toBeDefined();
+    });
+
+    it("drops the sync-owned rule when an installed skill loses its entire trigger block", () => {
+      const plugin = install("agent-skills@remote", "agent-skills");
+      const demo = pluginFile(plugin, "demo", GUARANTEED_PLUGIN_SKILL);
+      pluginFile(plugin, "other", SKILL_MD("other", "other-keyword"));
+      run("sync", homeDir);
+      expect(Object.keys(rules().skills)).toEqual(["agent-skills:demo", "agent-skills:other"]);
+
+      write(demo, "---\nname: demo\ndescription: demo description\n---\n");
+      expect(run("sync-status", homeDir).code).toBe(1);
+      run("sync", homeDir);
+      expect(Object.keys(rules().skills)).toEqual(["agent-skills:other"]);
+      expect(run("sync-status", homeDir).code).toBe(0);
+    });
+
+    it("preserves the sync-owned rule when an installed skill cannot be parsed", () => {
+      const plugin = install("agent-skills@remote", "agent-skills");
+      const demo = pluginFile(plugin, "demo", GUARANTEED_PLUGIN_SKILL);
+      pluginFile(plugin, "other", SKILL_MD("other", "other-keyword"));
+      run("sync", homeDir);
+      const synced = rules();
+      expect(synced.skills["agent-skills:demo"]).toBeDefined();
+      write(demo, "---\nname: demo\nx-smart-triggers: [\n---\n");
+      run("sync", homeDir);
+
+      expect(rules().skills).toEqual(synced.skills);
+      expect(rules()._sync.syncedSkills).toContain("agent-skills:demo");
+    });
+
+    it("rejects a key claimed by two enabled providers and names both", () => {
+      const first = install("first@one", "agent-skills");
+      pluginFile(first, "demo", GUARANTEED_PLUGIN_SKILL);
+      pluginFile(first, "other", GUARANTEED_PLUGIN_SKILL.replaceAll("demo", "other"));
+      run("sync", homeDir);
+      expect(rules().skills["agent-skills:demo"]).toBeDefined();
+      const second = install("second@two", "agent-skills");
+      pluginFile(second, "demo", GUARANTEED_PLUGIN_SKILL);
+      expect(hook(projectDir)).not.toContain("agent-skills:demo");
+
+      const synced = run("sync", homeDir);
+      expect(synced.code).toBe(0);
+      expect(Object.keys(rules().skills)).toEqual(["agent-skills:other"]);
+      expect(run("sync-status", homeDir).code).toBe(0);
+      const validation = run("validate", homeDir);
+      expect(validation.code).toBe(1);
+      for (const output of [synced.stdout, validation.stdout]) {
+        expect(output).toContain("agent-skills:demo");
+        expect(output).toContain("first@one");
+        expect(output).toContain("second@two");
+      }
+    });
   });
 
   it("a project skill survives the whole pipeline", () => {

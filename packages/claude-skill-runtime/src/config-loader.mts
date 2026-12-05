@@ -11,6 +11,7 @@ import path from "path";
 import type { DebugLogger, SkillConfig } from "./types.mjs";
 
 import { createLogger, createNoopLogger } from "./debug-logger.mjs";
+import { readPluginSkills } from "./plugin-roots.mjs";
 
 /**
  * Create a default empty skill configuration
@@ -81,12 +82,16 @@ export interface ConfigLoaderOptions {
 
 /** Outcome of reading one scope's skill-rules file. */
 type ScopeLoad =
-  | { status: "ok"; config: SkillConfig }
+  | { status: "ok"; config: SkillConfig; yaml: boolean }
   | { status: "absent" }
   | { status: "error" };
 
 export class ConfigLoader {
   private skillsDir: string;
+  private home = os.homedir();
+  private projectIsHome: boolean;
+  private userYamlSkills = new Set<string>();
+  private pluginSkills?: ReturnType<typeof readPluginSkills>["skills"];
   /** User-level skills dir (~/.claude/skills), set only when userScope is enabled. */
   private userSkillsDir: string | null = null;
   /**
@@ -104,14 +109,10 @@ export class ConfigLoader {
 
   constructor(projectDir: string, options: ConfigLoaderOptions = {}) {
     this.skillsDir = path.join(projectDir, ".claude", "skills");
-
-    if (options.userScope) {
-      // resolve ~ explicitly — fs does not expand it
-      const userSkillsDir = path.join(os.homedir(), ".claude", "skills");
-      // skip when the project IS ~/.claude, so the same file isn't merged with itself
-      if (path.resolve(userSkillsDir) !== path.resolve(this.skillsDir)) {
-        this.userSkillsDir = userSkillsDir;
-      }
+    const userSkillsDir = path.join(this.home, ".claude", "skills");
+    this.projectIsHome = path.resolve(userSkillsDir) === path.resolve(this.skillsDir);
+    if (options.userScope && !this.projectIsHome) {
+      this.userSkillsDir = userSkillsDir;
     }
   }
 
@@ -130,6 +131,8 @@ export class ConfigLoader {
    */
   loadSkillRules(): SkillConfig {
     this.skillScopes.clear();
+    this.userYamlSkills.clear();
+    this.pluginSkills = undefined;
     this.scopesLoaded = true;
 
     const project = this.loadConfigFrom(this.skillsDir);
@@ -153,6 +156,12 @@ export class ConfigLoader {
       project.status === "ok" ? this.ensureValidConfig(project.config) : null;
     const userConfig =
       user.status === "ok" ? this.ensureValidConfig(user.config) : null;
+
+    const personal = this.projectIsHome ? project : user;
+    if (personal.status === "ok" && personal.yaml) {
+      const config = this.projectIsHome ? projectConfig : userConfig;
+      this.userYamlSkills = new Set(Object.keys(config?.skills ?? {}));
+    }
 
     for (const name of Object.keys(userConfig?.skills ?? {})) {
       this.skillScopes.set(name, "user");
@@ -195,7 +204,9 @@ export class ConfigLoader {
       try {
         const config = load(filePath);
         // an empty file parses to undefined; treat it as "present but says nothing"
-        return config ? { status: "ok", config } : { status: "absent" };
+        return config
+          ? { status: "ok", config, yaml: filePath.endsWith(".yaml") }
+          : { status: "absent" };
       } catch (error) {
         if (process.env.DEBUG) {
           console.warn(
@@ -289,7 +300,10 @@ export class ConfigLoader {
       return null;
     }
 
-    return fs.readFileSync(skillPath, "utf8");
+    const content = fs.readFileSync(skillPath, "utf8");
+    return skillName.includes(":")
+      ? `Base directory for this skill: ${path.dirname(skillPath)}\n${content}`
+      : content;
   }
 
   /**
@@ -312,11 +326,21 @@ export class ConfigLoader {
     // scope map is built by loadSkillRules; populate it once on demand so content lookup
     // is not order-dependent on the caller having loaded rules first. Guard on the loaded
     // flag, not map size — a zero-skill config would otherwise re-read both files every call
-    if (!this.scopesLoaded && this.userSkillsDir) {
+    if (!this.scopesLoaded && (this.userSkillsDir || this.projectIsHome)) {
       this.loadSkillRules();
     }
 
-    // reject traversal and path segments before touching the filesystem
+    const scope = this.skillScopes.get(skillName);
+    if (skillName.includes(":")) {
+      if (!this.userYamlSkills.has(skillName) || (scope === "project" && !this.projectIsHome)) {
+        return null;
+      }
+      this.pluginSkills ??= readPluginSkills(this.home).skills;
+      const claims = this.pluginSkills.get(skillName);
+      return claims?.length === 1 ? claims[0]!.path : null;
+    }
+
+    // reject traversal before using a folder skill name as a path segment
     if (
       !skillName ||
       skillName.includes("..") ||
@@ -327,7 +351,6 @@ export class ConfigLoader {
       return null;
     }
 
-    const scope = this.skillScopes.get(skillName);
     const dir =
       scope === "user" && this.userSkillsDir
         ? this.userSkillsDir
