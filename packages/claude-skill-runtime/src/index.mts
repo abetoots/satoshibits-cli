@@ -32,6 +32,7 @@ export type {
 // config loading
 export { ConfigLoader, getLogger, createDefaultConfig } from "./config-loader.mjs";
 export type { ConfigLoaderOptions } from "./config-loader.mjs";
+export { pluginSkillRoots, readPluginSkills } from "./plugin-roots.mjs";
 
 // rule matching
 export { RuleMatcher } from "./rule-matcher.mjs";

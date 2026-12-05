@@ -3,10 +3,12 @@ import yaml from "js-yaml";
 // eslint-disable-next-line import-x/no-named-as-default -- prompts library exports default function named 'prompts'
 import prompts from "prompts";
 import fs from "fs";
+import os from "os";
 import path from "path";
+import { readPluginSkills } from "@satoshibits/claude-skill-runtime";
 
 import type { ValidateOptions } from "../types/index.js";
-import { skillExists } from "../utils/skill-paths.js";
+import { pluginConflict, skillExists } from "../utils/skill-paths.js";
 import type { SkillConfig, SkillRule } from "@satoshibits/claude-skill-runtime";
 
 interface ValidationIssue {
@@ -21,10 +23,19 @@ export async function validateCommand(options: ValidateOptions) {
 
   const cwd = process.cwd();
   const skillsDir = path.join(cwd, ".claude", "skills");
+  const home = os.homedir();
+  const pluginSkills = path.resolve(cwd) === path.resolve(home)
+    ? readPluginSkills(home).skills
+    : undefined;
+  const conflicts = new Map<string, string>();
+  for (const [name, claims] of pluginSkills ?? []) {
+    if (claims.length > 1) conflicts.set(name, pluginConflict(claims));
+  }
 
   // 1. Check if .claude/skills exists
   if (!fs.existsSync(skillsDir)) {
     console.log(chalk.red("❌ Error: .claude/skills/ directory not found"));
+    for (const [name, message] of conflicts) console.log(chalk.red(`  - ${name}: ${message}`));
     console.log(chalk.dim("   Run: npx cl-auto-skills init\n"));
     process.exit(1);
   }
@@ -44,6 +55,7 @@ export async function validateCommand(options: ValidateOptions) {
 
   if (!config) {
     console.log(chalk.red("❌ Error: No skill-rules configuration found"));
+    for (const [name, message] of conflicts) console.log(chalk.red(`  - ${name}: ${message}`));
     console.log(
       chalk.dim("   Expected: skill-rules.yaml or skill-rules.json\n"),
     );
@@ -51,7 +63,11 @@ export async function validateCommand(options: ValidateOptions) {
   }
 
   // 3. Collect all validation issues
-  const issues: ValidationIssue[] = [];
+  const issues: ValidationIssue[] = Array.from(conflicts, ([skillName, message]) => ({
+    severity: "error",
+    skillName,
+    message,
+  }));
 
   // The `skills:` block has three distinct states. A present-but-malformed block (scalar
   // or list) must be reported as an ERROR and never rewritten — `config` is the object
@@ -107,15 +123,17 @@ export async function validateCommand(options: ValidateOptions) {
   const validSkills: string[] = [];
 
   for (const skillName of Object.keys(skills)) {
-    if (malformedRules.has(skillName)) continue; // already reported above
-    if (skillExists(skillsDir, skillName)) {
+    if (malformedRules.has(skillName) || conflicts.has(skillName)) continue;
+    if (skillExists(skillsDir, skillName, pluginSkills)) {
       validSkills.push(skillName);
     } else {
       orphanedSkills.push(skillName);
       issues.push({
         severity: "error",
         skillName,
-        message: "Referenced in skill-rules but SKILL.md not found",
+        message: skillName.includes(":")
+          ? "Plugin skill not found in enabled user installations"
+          : "Referenced in skill-rules but SKILL.md not found",
         suggestion: "Remove from skill-rules or create SKILL.md",
       });
     }

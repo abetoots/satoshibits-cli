@@ -1,6 +1,10 @@
 import fs from "fs";
 import path from "path";
 
+import type { readPluginSkills } from "@satoshibits/claude-skill-runtime";
+
+type PluginSkills = ReturnType<typeof readPluginSkills>["skills"];
+
 /**
  * The canonical filename casings a skill's definition may use.
  *
@@ -14,9 +18,7 @@ const SKILL_FILENAMES = ["SKILL.md", "skill.md"] as const;
 /**
  * Resolve a skill's definition file, or null if none exists.
  *
- * This is the SINGLE resolution primitive — `skillExists`, sync's drop predicate,
- * validate's orphan check, and the add-skill existence guard all funnel through it, so the
- * "which files count as this skill" invariant cannot drift between call sites.
+ * Folder-skill existence checks share this resolver with document discovery.
  */
 export function resolveSkillFile(
   skillsDir: string,
@@ -30,8 +32,20 @@ export function resolveSkillFile(
 }
 
 /**
- * Does a skill's definition file exist on disk (either casing)?
+ * Folder skills resolve on disk and qualified skills require a single plugin provider.
  */
-export function skillExists(skillsDir: string, name: string): boolean {
+export function skillExists(
+  skillsDir: string,
+  name: string,
+  pluginSkills?: PluginSkills,
+): boolean {
+  if (name.includes(":")) return pluginSkills?.get(name)?.length === 1;
   return resolveSkillFile(skillsDir, name) !== null;
+}
+
+export function pluginConflict(claims: { provider: string }[]): string {
+  return `Plugin skill is provided by multiple installations: ${claims
+    .map(({ provider }) => provider)
+    .sort()
+    .join(", ")}`;
 }

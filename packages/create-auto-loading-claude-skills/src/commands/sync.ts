@@ -25,6 +25,7 @@ import crypto from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { readPluginSkills } from "@satoshibits/claude-skill-runtime";
 
 import type { SmartTriggers } from "../parsers/frontmatter-parser.js";
 import type { SyncMetadata, SyncOptions } from "../types/index.js";
@@ -35,7 +36,7 @@ import {
   parseFrontmatter,
   smartTriggersToSkillRule,
 } from "../parsers/frontmatter-parser.js";
-import { skillExists } from "../utils/skill-paths.js";
+import { pluginConflict, skillExists } from "../utils/skill-paths.js";
 
 /**
  * Extended SkillConfig with sync metadata for tracking auto-synced vs manual skills
@@ -86,6 +87,7 @@ function computeChecksum(skills: Record<string, Partial<SkillRule>>): string {
 interface SkillFile {
   path: string;
   scope: "personal" | "project";
+  plugin?: { key: string; content: string };
 }
 
 /**
@@ -171,71 +173,45 @@ function loadExistingConfig(configPath: string): SkillRulesConfig | null {
   }
 }
 
-/**
- * Main sync command
- */
-export async function syncCommand(options: SyncOptions = {}): Promise<void> {
-  const { dryRun = false, verbose = false, force = false } = options;
+const byKey = <T,>(entries: Record<string, T>): Record<string, T> =>
+  Object.fromEntries(Object.keys(entries).sort().map((key) => [key, entries[key]!]));
 
-  console.log(chalk.blue.bold("\n🔄 Syncing skill triggers\n"));
+function sameRules(left: SkillRulesConfig["skills"], right: SkillRulesConfig["skills"]): boolean {
+  const options = { sortKeys: true, noRefs: true };
+  return yaml.dump(left, options) === yaml.dump(right, options);
+}
 
-  const cwd = process.cwd();
+async function prepareSync(
+  cwd: string,
+  existingConfig: SkillRulesConfig | null,
+  { verbose = false, force = false }: SyncOptions = {},
+) {
   const skillsDir = path.join(cwd, ".claude", "skills");
-  const configPath = path.join(skillsDir, "skill-rules.yaml");
-
-  // Writing personal (~/.claude) skills into a PROJECT config breaks them: the runtime
-  // resolves a skill's SKILL.md only from the scope that declared it, so a
-  // project-declared copy of a personal skill points at <project>/.claude/skills/<name>,
-  // which does not exist — and, because project wins collisions, it also shadows the
-  // working user-scope entry. That scope isolation is deliberate: a project config is
-  // untrusted data, so it must not be able to name a file under $HOME. When syncing a
-  // project, emit project skills only.
-  const userSkillsDir = path.join(os.homedir(), ".claude", "skills");
-  const syncingUserScope =
-    path.resolve(skillsDir) === path.resolve(userSkillsDir);
-  /** personal skills deliberately not written into a project config (see above) */
-  const skippedPersonal: string[] = [];
-
-  // 1. find skill files from both personal and project scopes
-  const spinner = ora("Scanning for SKILL.md files...").start();
-  const { files: skillFiles, legacyCommandsCount } = await findSkillFiles(cwd);
-
-  if (skillFiles.length === 0) {
-    spinner.warn(
-      "No SKILL.md files found in ~/.claude/skills/ or <project>/.claude/skills/",
-    );
-
-    // If a synced config already exists, keep going with an empty rule set so the stale
-    // entries are cleared. Returning here left `sync-status` permanently stale after the
-    // last SKILL.md was deleted, with `sync` refusing to repair it.
-    const priorConfig = loadExistingConfig(configPath);
-    if (!priorConfig?._sync) {
-      if (legacyCommandsCount > 0) reportLegacyCommands(legacyCommandsCount);
-      console.log(
-        chalk.dim("Create skills using: cl-auto-skills add-skill <name>"),
-      );
-      return;
-    }
-
-    console.log(
-      chalk.dim("Clearing previously synced entries from skill-rules.yaml"),
-    );
-  }
-
-  const personalCount = skillFiles.filter((f) => f.scope === "personal").length;
-  const projectCount = skillFiles.filter((f) => f.scope === "project").length;
-  spinner.succeed(
-    `Found ${skillFiles.length} skill file(s)` +
-      (personalCount > 0 ? chalk.dim(` (${personalCount} personal, ${projectCount} project)`) : ""),
-  );
-
-  if (legacyCommandsCount > 0) reportLegacyCommands(legacyCommandsCount);
-
-  // 2. load existing config
-  const existingConfig = loadExistingConfig(configPath);
+  const home = os.homedir();
+  const syncingUserScope = path.resolve(cwd) === path.resolve(home);
   const existingSkills = existingConfig?.skills ?? {};
   const syncMetadata = existingConfig?._sync;
   const manualSkills = new Set(syncMetadata?.manualSkills ?? []);
+  const { files: skillFiles, legacyCommandsCount } = await findSkillFiles(cwd);
+  const pluginSkills = syncingUserScope ? readPluginSkills(home) : undefined;
+  const conflicts = new Map<string, string>();
+
+  for (const [key, claims] of pluginSkills?.skills ?? []) {
+    if (claims.length > 1) {
+      conflicts.set(key, pluginConflict(claims));
+    } else {
+      const claim = claims[0]!;
+      skillFiles.push({
+        path: claim.path,
+        scope: "personal",
+        plugin: { key, content: claim.content },
+      });
+    }
+  }
+
+  const skippedPersonal: string[] = [];
+  const untriggeredPlugins = new Set<string>();
+  const invalidPlugins = new Set<string>();
 
   // 3. parse each skill file
   const result: SyncResult = {
@@ -250,19 +226,20 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
   const skillScopes: Record<string, "personal" | "project"> = {};
 
   for (const skillFile of skillFiles) {
-    const { path: filePath, scope } = skillFile;
+    const { path: filePath, scope, plugin } = skillFile;
     const relativePath = scope === "personal"
-      ? path.relative(os.homedir(), filePath)
+      ? path.relative(home, filePath)
       : path.relative(cwd, filePath);
 
     if (verbose) {
       console.log(chalk.dim(`  Parsing ${relativePath} (${scope})...`));
     }
 
-    const content = fs.readFileSync(filePath, "utf8");
+    const content = plugin?.content ?? fs.readFileSync(filePath, "utf8");
     const parsed = parseFrontmatter(content, filePath);
 
     if (!parsed.success) {
+      if (plugin) invalidPlugins.add(plugin.key.split(":")[0]!);
       result.errors.push({
         skill: relativePath,
         error: parsed.error ?? "Unknown parse error",
@@ -272,12 +249,16 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
 
     // extract skill name
     const skillName =
-      parsed.frontmatter?.standard.name ?? inferSkillName(filePath);
+      plugin?.key ?? parsed.frontmatter?.standard.name ?? inferSkillName(filePath);
+    if (!plugin && skillName.includes(":")) continue;
 
     // check for x-smart-triggers
     const triggers = parsed.frontmatter?.smartTriggers;
 
     if (!triggers) {
+      if (plugin && !Object.hasOwn(parsed.frontmatter?.raw ?? {}, "x-smart-triggers")) {
+        untriggeredPlugins.add(skillName);
+      }
       result.skipped.push(skillName);
       if (verbose) {
         console.log(chalk.dim(`    Skipped (no x-smart-triggers)`));
@@ -343,6 +324,7 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
   const droppedPersonal: string[] = [];
   /** previously-synced entries whose SKILL.md no longer exists */
   const droppedStale: string[] = [];
+  const droppedTriggers: string[] = [];
   /**
    * Previously-synced entries whose SKILL.md is still present but produced no rule this
    * run (parse error / triggers removed). Preserved AND kept sync-owned, so a later
@@ -357,38 +339,47 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
 
   // then, preserve manual skills (those not synced from SKILL.md)
   for (const [name, rule] of Object.entries(existingSkills)) {
+    if (conflicts.has(name)) continue;
+    const pluginName = name.includes(":") ? name.split(":")[0] : undefined;
+    const previousScope = syncMetadata?.skillScopes?.[name];
+    const available = pluginName
+      ? pluginSkills?.activePlugins.has(pluginName) === true
+      : true;
+    const missing = available && !invalidPlugins.has(pluginName ?? "") &&
+      !skillExists(skillsDir, name, pluginSkills?.skills);
+
     if (syncedRules[name]) {
       // skill was synced, use synced version (but preserve manual additions)
       if (!force && manualSkills.has(name)) {
         // user manually edited this skill, preserve their changes
         mergedSkills[name] = { ...mergedSkills[name], ...rule };
+        newManualSkills.push(name);
         result.preserved.push(name);
       }
     } else if (
       !syncingUserScope &&
-      syncMetadata?.skillScopes?.[name] === "personal"
+      previousScope === "personal"
     ) {
       // MIGRATION: a previous release copied personal skills into this project config.
       // Their SKILL.md lives under $HOME, never under the project, so the runtime cannot
       // resolve them and — because project rules win collisions — they shadow the working
       // user-scope skill. Always drop them from a project config.
       droppedPersonal.push(name);
-    } else if (
-      syncMetadata?.skillScopes?.[name] &&
-      !skillExists(skillsDir, name)
-    ) {
+    } else if (previousScope && untriggeredPlugins.has(name)) {
+      droppedTriggers.push(name);
+    } else if (previousScope && missing) {
       // Previously synced, and its SKILL.md is genuinely GONE (not merely unparseable or
       // stripped of triggers — those still exist on disk). Drop it so a deleted skill's
       // generated rule doesn't linger forever. Same existence predicate `validate` uses.
       droppedStale.push(name);
-    } else if (syncMetadata?.skillScopes?.[name]) {
+    } else if (previousScope) {
       // Previously synced, file still present but produced no rule this run (parse error /
       // triggers removed). Preserve the rule, but keep it SYNC-OWNED — carrying its prior
       // scope forward (below) — so a later genuine deletion still drops it. Demoting it to
       // "manual" here would permanently defeat the stale-drop for that skill.
       mergedSkills[name] = rule;
       preservedSyncOwned.push(name);
-      skillScopes[name] = syncMetadata.skillScopes[name];
+      skillScopes[name] = previousScope;
       result.preserved.push(name);
     } else {
       // Genuinely hand-written (no sync metadata): preserve as a manual entry.
@@ -408,17 +399,56 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
       existingConfig?.description ??
       "Auto-generated by sync command. Manual entries preserved.",
     settings: existingConfig?.settings,
-    skills: mergedSkills,
+    skills: byKey(mergedSkills),
     _sync: {
       lastSync: new Date().toISOString(),
       checksum,
       // keep transiently-broken synced skills in the sync-owned set so their scope
       // metadata survives and a later deletion still drops them
-      syncedSkills: [...Object.keys(syncedRules), ...preservedSyncOwned],
-      manualSkills: newManualSkills,
-      skillScopes,
+      syncedSkills: [...Object.keys(syncedRules), ...preservedSyncOwned].sort(),
+      manualSkills: newManualSkills.sort(),
+      skillScopes: byKey(skillScopes),
     },
   };
+
+  return {
+    finalConfig, result, skillFiles, legacyCommandsCount, conflicts,
+    droppedStale, droppedTriggers, droppedPersonal, skippedPersonal,
+  };
+}
+
+/**
+ * Main sync command
+ */
+export async function syncCommand(options: SyncOptions = {}): Promise<void> {
+  const { dryRun = false, verbose = false } = options;
+  console.log(chalk.blue.bold("\n🔄 Syncing skill triggers\n"));
+
+  const cwd = process.cwd();
+  const skillsDir = path.join(cwd, ".claude", "skills");
+  const configPath = path.join(skillsDir, "skill-rules.yaml");
+  const existingConfig = loadExistingConfig(configPath);
+  const spinner = ora("Scanning for SKILL.md files...").start();
+  const {
+    finalConfig, result, skillFiles, legacyCommandsCount, conflicts,
+    droppedStale, droppedTriggers, droppedPersonal, skippedPersonal,
+  } = await prepareSync(cwd, existingConfig, options);
+
+  if (skillFiles.length === 0 && conflicts.size === 0) {
+    spinner.warn("No SKILL.md files found in skill directories");
+    if (!existingConfig?._sync) {
+      if (legacyCommandsCount > 0) reportLegacyCommands(legacyCommandsCount);
+      console.log(chalk.dim("Create skills using: cl-auto-skills add-skill <name>"));
+      return;
+    }
+  } else {
+    spinner.succeed(`Found ${skillFiles.length + conflicts.size} skill(s)`);
+  }
+
+  if (legacyCommandsCount > 0) reportLegacyCommands(legacyCommandsCount);
+  for (const [key, message] of conflicts) {
+    console.log(chalk.yellow(`⚠️  ${key}: ${message}`));
+  }
 
   // 7. output results
   console.log("");
@@ -451,6 +481,12 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
     if (verbose) {
       droppedStale.forEach((s) => console.log(chalk.dim(`    ${s}`)));
     }
+  }
+
+  if (droppedTriggers.length > 0) {
+    console.log(chalk.yellow(
+      `⊘ ${dryRun ? "Would remove" : "Removed"} plugin rules without triggers: ${droppedTriggers.join(", ")}`,
+    ));
   }
 
   if (droppedPersonal.length > 0) {
@@ -500,6 +536,8 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
     console.log(chalk.dim(`  ${configPath}`));
     console.log(chalk.cyan("\nGenerated config:"));
     console.log(chalk.dim(yaml.dump(finalConfig, { lineWidth: 100 })));
+  } else if (existingConfig && sameRules(existingConfig.skills ?? {}, finalConfig.skills)) {
+    console.log(chalk.dim("\nNo rule changes."));
   } else {
     // ensure directory exists
     if (!fs.existsSync(skillsDir)) {
@@ -510,7 +548,7 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
     console.log(
       chalk.green(`\n✓ Written to ${path.relative(cwd, configPath)}`),
     );
-    console.log(chalk.dim(`  Checksum: ${checksum}`));
+    console.log(chalk.dim(`  Checksum: ${finalConfig._sync?.checksum}`));
   }
 }
 
@@ -590,55 +628,11 @@ export async function checkSyncStatus(
     };
   }
 
-  // find current skill files and compute checksum (read-only: no legacy notice here)
-  const { files: skillFiles } = await findSkillFiles(rootDir);
-  const currentRules: Record<string, Partial<SkillRule>> = {};
-  const skillScopes: Record<string, "personal" | "project"> = {};
-
-  // must mirror syncCommand's scope rule exactly — including personal skills here while
-  // sync excludes them would report "stale" the instant after a clean sync
-  const statusUserSkillsDir = path.join(os.homedir(), ".claude", "skills");
-  const statusSyncingUserScope =
-    path.resolve(skillsDir) === path.resolve(statusUserSkillsDir);
-
-  for (const skillFile of skillFiles) {
-    const { path: filePath, scope } = skillFile;
-    if (scope === "personal" && !statusSyncingUserScope) continue;
-    const content = fs.readFileSync(filePath, "utf8");
-    const parsed = parseFrontmatter(content, filePath);
-
-    if (parsed.success && parsed.frontmatter?.smartTriggers) {
-      const skillName =
-        parsed.frontmatter.standard.name ?? inferSkillName(filePath);
-
-      // apply same scope precedence as syncCommand: project wins
-      const existingScope = skillScopes[skillName];
-      if (existingScope === "project" && scope === "personal") {
-        continue;
-      }
-
-      const description =
-        parsed.frontmatter.standard.description ?? `Skill: ${skillName}`;
-      const rule = smartTriggersToSkillRule(
-        parsed.frontmatter.smartTriggers,
-        description,
-      );
-
-      // apply same inference logic as syncCommand for consistent checksums
-      rule.type ??= inferSkillType(parsed.frontmatter.smartTriggers);
-      rule.enforcement ??= inferEnforcement(parsed.frontmatter.smartTriggers);
-      rule.priority ??= inferPriority(parsed.frontmatter.smartTriggers);
-      currentRules[skillName] = rule;
-      skillScopes[skillName] = scope;
-    }
-  }
-
-  const currentChecksum = computeChecksum(currentRules);
-
-  if (currentChecksum !== syncMetadata.checksum) {
+  const { finalConfig } = await prepareSync(rootDir, config);
+  if (!sameRules(config?.skills ?? {}, finalConfig.skills)) {
     return {
       isStale: true,
-      message: `skill-rules.yaml is stale (checksum mismatch). Run sync to update.`,
+      message: "skill-rules.yaml is stale. Run sync to update.",
     };
   }
 
