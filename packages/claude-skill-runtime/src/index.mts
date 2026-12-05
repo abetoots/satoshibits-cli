@@ -33,6 +33,7 @@ export type {
 export { ConfigLoader, getLogger, createDefaultConfig } from "./config-loader.mjs";
 export type { ConfigLoaderOptions } from "./config-loader.mjs";
 export { pluginSkillRoots, readPluginSkills } from "./plugin-roots.mjs";
+export { splitSkillFrontmatter } from "./skill-frontmatter.mjs";
 
 // rule matching
 export { RuleMatcher } from "./rule-matcher.mjs";
