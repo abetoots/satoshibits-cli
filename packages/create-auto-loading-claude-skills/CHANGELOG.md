@@ -1,5 +1,16 @@
 # @satoshibits/create-auto-loading-claude-skills
 
+## 2.1.0
+
+### Minor Changes
+
+- 68d8715: Resolve user-installed Claude Code plugin skills in the compiler and activation hook. Sync qualified rules from plugin skill frontmatter, validate their providers, and leave the rules file untouched when its rules are unchanged.
+
+### Patch Changes
+
+- Updated dependencies [68d8715]
+  - @satoshibits/claude-skill-runtime@1.2.0
+
 ## 2.0.0
 
 ### Major Changes
