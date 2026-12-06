@@ -5,15 +5,13 @@
  */
 
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 
 import { DiscoveryCacheManager } from "../src/utils/discovery-cache.js";
 
-const TEST_PROJECT_DIR = path.join(
-  import.meta.dirname,
-  "../__tests__/fixtures/cache-project",
-);
+const TEST_PROJECT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "cache-project-"));
 const TEST_CACHE_FILE = path.join(
   TEST_PROJECT_DIR,
   ".claude/cache/discovered-docs.json",

@@ -5,16 +5,13 @@
  */
 
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 
 import { TemplateCatalog } from "../src/utils/template-catalog.js";
 
-// test fixtures - relative to tests/ directory
-const TEST_FIXTURES_DIR = path.join(
-  import.meta.dirname,
-  "../__tests__/fixtures/templates",
-);
+const TEST_FIXTURES_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "template-catalog-"));
 // production templates - relative to tests/ directory
 const PRODUCTION_TEMPLATES_DIR = path.join(
   import.meta.dirname,
