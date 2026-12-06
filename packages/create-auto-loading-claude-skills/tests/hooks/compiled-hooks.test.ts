@@ -8,6 +8,7 @@
  *
  * IMPORTANT: Run `pnpm build` before running these tests
  */
+import { execFileSync } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -67,8 +68,7 @@ describe("Compiled Hooks", () => {
     let tmpDir: string;
 
     beforeAll(() => {
-      // create temp directory for test project
-      tmpDir = fs.mkdtempSync(path.join(process.cwd(), ".test-compiled-"));
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "test-compiled-"));
       setupMockProject(tmpDir);
     });
 
@@ -212,7 +212,8 @@ skills:
   }
 
   beforeAll(() => {
-    tmpDir = fs.mkdtempSync(path.join(process.cwd(), ".test-cwd-payload-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "test-cwd-payload-"));
+    execFileSync("git", ["init", "--quiet"], { cwd: tmpDir });
     fs.mkdirSync(path.join(tmpDir, ".claude/cache"), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, ".claude/skills"), { recursive: true });
     fs.writeFileSync(

@@ -8,7 +8,7 @@
       "outputs": ["dist/**"]
     },
     "lint": {
-      "dependsOn": ["^lint"]
+      "dependsOn": ["^lint", "^build"]
     },
     "pre-commit": {
       "dependsOn": ["^pre-commit"]
@@ -20,7 +20,7 @@
       "dependsOn": ["build"]
     },
     "typecheck": {
-      "dependsOn": ["^typecheck"]
+      "dependsOn": ["^typecheck", "^build"]
     }
   }
 }
